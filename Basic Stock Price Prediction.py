@@ -3,7 +3,7 @@
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
-import yfinance as yf
+from sklearn.base import clone
 from datetime import datetime, timedelta
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LinearRegression
@@ -47,12 +47,17 @@ class DataLoader:
     def _load_from_yahoo(self, stock_code):
         """Download historical OHLCV data via yfinance."""
         try:
+            import yfinance as yf
             self.data = yf.download(
                 stock_code,
                 start=self.start_date.strftime('%Y-%m-%d'),
                 end=self.end_date.strftime('%Y-%m-%d'),
                 auto_adjust=True,  
             )
+            if self.data.empty:
+                raise ValueError("No prices returned")
+            if isinstance(self.data.columns, pd.MultiIndex):
+                self.data.columns = self.data.columns.get_level_values(0)
             self.data.reset_index(inplace=True)
             return self.data
         except Exception as e:
@@ -64,7 +69,9 @@ class DataLoader:
         if self.data is None:
             raise ValueError("Call load_data() before preprocess_data().")
 
-        df = self.data
+        df = self.data.sort_values('Date').copy()
+        if df['Date'].duplicated().any():
+            raise ValueError('Duplicate trading dates')
 
         # Trend indicators
         df['SMA_20'] = df['Close'].rolling(20).mean()
@@ -77,7 +84,8 @@ class DataLoader:
             df['Target'] = df['Close'].shift(-5)
         else:
             
-            df['Target'] = (df['Close'].shift(-1) > df['Close']).astype(int)
+            future = df['Close'].shift(-1)
+            df['Target'] = (future > df['Close']).where(future.notna())
 
        
         for horizon in [2, 5, 60, 250, 1000]:
@@ -144,11 +152,14 @@ class Backtester:
 
     @staticmethod
     def backtest(data, model, features, problem_type='classification', start=2500, step=250):
+        gap = 5 if problem_type == 'regression' else 1
+        if step <= 0 or not gap < start < len(data):
+            raise ValueError("Need positive step and more history than the training window")
         all_predictions = []
         for i in range(start, len(data), step):
-            train = data.iloc[:i]
+            train = data.iloc[:i-gap]
             test  = data.iloc[i:i + step]
-            preds = Backtester._predict_window(train, test, features, model)
+            preds = Backtester._predict_window(train, test, features, clone(model))
             all_predictions.append(preds)
         return pd.concat(all_predictions)
 
@@ -179,14 +190,17 @@ class FinancialAnalyzer:
         data = self.loader.data
 
         # Hold out the last 100 rows as a final test set
-        train_data = data.iloc[:-100]
+        gap = 5 if self.problem_type == 'regression' else 1
+        train_data = data.iloc[:-(100 + gap)]
+        if len(train_data) <= 2500:
+            raise ValueError('Insufficient history after feature warmup. Use a longer series.')
         test_data  = data.iloc[-100:]
 
         self.model.train(train_data[self.features], train_data['Target'])
         test_preds = self.model.predict(test_data[self.features])
 
         backtest_preds = Backtester.backtest(
-            data, self.model.model, self.features, self.problem_type
+            train_data, self.model.model, self.features, self.problem_type
         )
 
         self._evaluate(test_data['Target'], test_preds, backtest_preds)
@@ -206,7 +220,12 @@ class FinancialAnalyzer:
                 'mse': mean_squared_error(y_true, y_pred),
                 'r2':  r2_score(y_true, y_pred),
             }
-        return {'precision': precision_score(y_true, y_pred)}
+        return {
+            'precision': precision_score(y_true, y_pred, zero_division=0),
+            'positive_rate': float(np.mean(y_true)),
+            'predicted_positive': int(np.sum(y_pred)),
+            'samples': len(y_true),
+        }
 
     def _feature_importances(self):
         if self.problem_type == 'regression':
@@ -260,3 +279,4 @@ if __name__ == "__main__":
     print("  Top Feature Importances:")
     for feat, imp in sorted(cls['feature_importances'].items(), key=lambda x: x[1], reverse=True)[:5]:
         print(f"    {feat}: {imp:.4f}")
+
